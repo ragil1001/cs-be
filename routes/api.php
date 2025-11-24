@@ -83,6 +83,32 @@ Route::prefix('mobile')->group(function () {
         Route::post('/change-password', [MobileAuthController::class, 'changePassword']);
         Route::post('/update-fcm-token', [MobileAuthController::class, 'updateFcmToken']);
         Route::get('/check-status', [MobileAuthController::class, 'checkStatus']);
+
+        Route::prefix('tasks')->group(function () {
+            // Schedule info
+            Route::get('/schedule/today', [MobileTaskController::class, 'getTodaySchedule']);
+
+            // Tasks by frequency
+            Route::get('/frequency/{frequencyType}', [MobileTaskController::class, 'getTasksByFrequency'])
+                ->where('frequencyType', 'daily|weekly|monthly');
+
+            // Task detail
+            Route::get('/{taskId}', [MobileTaskController::class, 'getTaskDetail']);
+
+            // Task statistics
+            Route::get('/statistics/summary', [MobileTaskController::class, 'getTaskStatistics']);
+
+            // Work session management
+            Route::post('/{taskId}/sessions/start', [MobileTaskController::class, 'startWorkSession']);
+            Route::post('/sessions/{sessionId}/complete', [MobileTaskController::class, 'completeWorkSession']);
+
+            // Photo upload
+            Route::post('/sessions/{sessionId}/photos', [MobileTaskController::class, 'uploadPhotos']);
+
+            // Get photo (authenticated)
+            Route::get('/photos/{photo}', [MobileTaskController::class, 'getPhoto'])
+                ->name('mobile.tasks.photo');
+        });
     });
 });
 
