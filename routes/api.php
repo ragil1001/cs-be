@@ -102,8 +102,12 @@ Route::prefix('mobile')->group(function () {
             Route::post('/{taskId}/sessions/start', [MobileTaskController::class, 'startWorkSession']);
             Route::post('/sessions/{sessionId}/complete', [MobileTaskController::class, 'completeWorkSession']);
 
-            // Photo upload
+            // Photo upload (OPTIMIZED)
             Route::post('/sessions/{sessionId}/photos', [MobileTaskController::class, 'uploadPhotos']);
+
+            // NEW: Check photo processing status
+            Route::get('/photos/{photoId}/status', [MobileTaskController::class, 'checkPhotoStatus']);
+            Route::post('/photos/check-status', [MobileTaskController::class, 'checkPhotosStatus']);
 
             // Get photo (authenticated)
             Route::get('/photos/{photo}', [MobileTaskController::class, 'getPhoto'])

@@ -19,74 +19,120 @@ class ImageCompressionService
     }
 
     /**
-     * Compress and resize image
+     * Copy EXIF metadata using ExifTool
      */
-    public function compress(string $filePath, array $options = []): array
+    public function copyExifUsingExiftool(string $original, string $target): bool
     {
-        $maxWidth = $options['max_width'] ?? $this->maxWidth;
-        $maxHeight = $options['max_height'] ?? $this->maxHeight;
-        $quality = $options['quality'] ?? $this->quality;
+        $original = escapeshellarg($original);
+        $target = escapeshellarg($target);
 
+        $cmd = "exiftool -overwrite_original -TagsFromFile {$original} {$target} 2>&1";
+        exec($cmd, $output, $status);
+
+        Log::info("ExifTool executed", [
+            'cmd' => $cmd,
+            'status' => $status,
+            'output' => $output
+        ]);
+
+        return $status === 0;
+    }
+
+    /**
+     * Convert image to JPEG while preserving EXIF
+     */
+    public function convertToJpeg(string $filePath, bool $forceRencode = false): array
+    {
         try {
-            // PENTING: Extract EXIF SEBELUM kompresi karena proses kompresi akan menghilangkan EXIF
-            $originalFileSize = filesize($filePath);
+            $mimeType = mime_content_type($filePath);
+            $fileSize = filesize($filePath);
 
-            $image = $this->manager->read($filePath);
+            Log::info('Starting conversion to JPEG', [
+                'file' => basename($filePath),
+                'original_mime' => $mimeType,
+                'original_size' => number_format($fileSize / 1024, 2) . ' KB',
+                'force_rencode' => $forceRencode
+            ]);
 
-            // Get original dimensions
-            $originalWidth = $image->width();
-            $originalHeight = $image->height();
+            $isJpeg = in_array($mimeType, ['image/jpeg', 'image/jpg']);
+            $needsRencode = false;
 
-            // Calculate new dimensions maintaining aspect ratio
-            if ($originalWidth > $maxWidth || $originalHeight > $maxHeight) {
-                if ($originalWidth > $originalHeight) {
-                    $newWidth = $maxWidth;
-                    $newHeight = (int) ($originalHeight * ($maxWidth / $originalWidth));
-                } else {
-                    $newHeight = $maxHeight;
-                    $newWidth = (int) ($originalWidth * ($maxHeight / $originalHeight));
+            if ($isJpeg && !$forceRencode) {
+                $hasExif = false;
+                if (extension_loaded('exif')) {
+                    $exifTest = @exif_read_data($filePath, null, true);
+                    $hasExif = $exifTest !== false && !empty($exifTest);
                 }
 
-                $image->scale($newWidth, $newHeight);
-            } else {
-                $newWidth = $originalWidth;
-                $newHeight = $originalHeight;
+                if (!$hasExif) {
+                    Log::info('JPEG has no EXIF, re-encoding…');
+                    $needsRencode = true;
+                } else {
+                    return [
+                        'converted' => false,
+                        'mime_type' => $mimeType,
+                        'file_size' => $fileSize
+                    ];
+                }
             }
 
-            // Encode with quality
-            $encoded = $image->toJpeg($quality);
+            if ($isJpeg && !$needsRencode && !$forceRencode) {
+                return [
+                    'converted' => false,
+                    'mime_type' => $mimeType,
+                    'file_size' => $fileSize
+                ];
+            }
 
-            // Save compressed image
-            file_put_contents($filePath, $encoded);
+            $image = $this->manager->read($filePath);
+            $width = $image->width();
+            $height = $image->height();
 
-            $compressedFileSize = filesize($filePath);
+            if ($mimeType === 'image/png') {
+                $canvas = $this->manager->create($width, $height);
+                $canvas->fill('ffffff');
+                $canvas->place($image, 'top-left');
+                $image = $canvas;
+            }
 
-            Log::info('Image compressed', [
-                'original_size' => $originalFileSize,
-                'compressed_size' => $compressedFileSize,
-                'compression_ratio' => round((1 - ($compressedFileSize / $originalFileSize)) * 100, 2) . '%'
-            ]);
+            $encoded = $image->toJpeg(95);
+
+            $pathInfo = pathinfo($filePath);
+
+            $newFilePath = $pathInfo['dirname'] . '/' . $pathInfo['filename'] . '.jpeg';
+
+            file_put_contents($newFilePath, $encoded);
+
+            // 🔥 COPY EXIF — ExifTool
+            $this->copyExifUsingExiftool($filePath, $newFilePath);
+
+            if ($filePath !== $newFilePath && file_exists($filePath)) {
+                unlink($filePath);
+            }
+
+            $newFileSize = filesize($newFilePath);
 
             return [
-                'original_width' => $originalWidth,
-                'original_height' => $originalHeight,
-                'compressed_width' => $newWidth,
-                'compressed_height' => $newHeight,
-                'file_size' => $compressedFileSize
+                'converted' => true,
+                'reencoded' => $needsRencode,
+                'old_path' => $filePath,
+                'new_path' => $newFilePath,
+                'mime_type' => 'image/jpeg',
+                'file_size' => $newFileSize,
+                'width' => $width,
+                'height' => $height
             ];
         } catch (\Exception $e) {
-            Log::error('Image compression failed', [
-                'file' => $filePath,
+            Log::error('JPEG conversion failed', [
+                'file' => basename($filePath),
                 'error' => $e->getMessage()
             ]);
-
             throw $e;
         }
     }
 
     /**
-     * Extract EXIF data from image
-     * HARUS dipanggil SEBELUM compress() karena kompresi akan menghilangkan EXIF
+     * Extract EXIF data
      */
     public function extractExif(string $filePath): array
     {
@@ -101,46 +147,38 @@ class ImageCompressionService
         ];
 
         try {
-            if (!function_exists('exif_read_data')) {
-                Log::warning('EXIF functions not available');
+            if (!extension_loaded('exif')) {
                 return $exifData;
             }
 
-            // Read EXIF with all sections
-            $exif = @exif_read_data($filePath, 0, true);
+            if (!file_exists($filePath)) {
+                return $exifData;
+            }
+
+            $mimeType = mime_content_type($filePath);
+
+            if (!in_array($mimeType, ['image/jpeg', 'image/jpg'])) {
+                return $exifData;
+            }
+
+            $exif = @exif_read_data($filePath, null, true);
 
             if ($exif === false || empty($exif)) {
-                Log::info('No EXIF data found in image', ['file' => basename($filePath)]);
                 return $exifData;
             }
 
-            // Photo taken date - prioritas dari berbagai section
             $exifData['photo_taken_at'] = $this->getExifDate($exif);
-
-            // Device info - gabungan Make dan Model
             $exifData['device_model'] = $this->getDeviceModel($exif);
-
-            // Camera settings
             $exifData['camera_iso'] = $this->getCameraISO($exif);
             $exifData['shutter_speed'] = $this->getShutterSpeed($exif);
             $exifData['aperture'] = $this->getAperture($exif);
 
-            // GPS coordinates
             $gps = $this->extractGpsCoordinates($exif);
             $exifData['gps_latitude'] = $gps['latitude'] ?? null;
             $exifData['gps_longitude'] = $gps['longitude'] ?? null;
-
-            // Log hasil ekstraksi
-            Log::info('EXIF data extracted', [
-                'file' => basename($filePath),
-                'has_datetime' => !empty($exifData['photo_taken_at']),
-                'has_device' => !empty($exifData['device_model']),
-                'has_gps' => !empty($exifData['gps_latitude']),
-                'sections_found' => array_keys($exif)
-            ]);
         } catch (\Exception $e) {
-            Log::warning('EXIF extraction failed', [
-                'file' => $filePath,
+            Log::error('EXIF extraction failed', [
+                'file' => basename($filePath),
                 'error' => $e->getMessage()
             ]);
         }
@@ -149,222 +187,166 @@ class ImageCompressionService
     }
 
     /**
-     * Get photo taken date from various EXIF sections
+     * Compress image and PRESERVE EXIF using ExifTool
      */
+    public function compress(string $filePath, array $options = []): array
+    {
+        $maxWidth = $options['max_width'] ?? $this->maxWidth;
+        $maxHeight = $options['max_height'] ?? $this->maxHeight;
+        $quality = $options['quality'] ?? $this->quality;
+
+        try {
+            $originalFileSize = filesize($filePath);
+            $tempOriginal = $filePath . '.orig_tmp';
+
+            // 🔥 Backup original (untouched EXIF)
+            copy($filePath, $tempOriginal);
+
+            $image = $this->manager->read($filePath);
+
+            $originalWidth = $image->width();
+            $originalHeight = $image->height();
+
+            $newWidth = $originalWidth;
+            $newHeight = $originalHeight;
+
+            if ($originalWidth > $maxWidth || $originalHeight > $maxHeight) {
+                $ratio = min($maxWidth / $originalWidth, $maxHeight / $originalHeight);
+                $newWidth = (int) round($originalWidth * $ratio);
+                $newHeight = (int) round($originalHeight * $ratio);
+                $image->scale($newWidth, $newHeight);
+            }
+
+            $encoded = $image->toJpeg($quality);
+
+            file_put_contents($filePath, $encoded);
+
+            // 🔥 Restore EXIF → ke file hasil kompresi
+            $this->copyExifUsingExiftool($tempOriginal, $filePath);
+
+            unlink($tempOriginal);
+
+            $compressedFileSize = filesize($filePath);
+            $compressionRatio = round((1 - ($compressedFileSize / $originalFileSize)) * 100, 2);
+
+            return [
+                'original_width' => $originalWidth,
+                'original_height' => $originalHeight,
+                'compressed_width' => $newWidth,
+                'compressed_height' => $newHeight,
+                'file_size' => $compressedFileSize,
+                'original_file_size' => $originalFileSize,
+                'compression_ratio' => $compressionRatio,
+                'final_path' => $filePath
+            ];
+        } catch (\Exception $e) {
+            Log::error('Compression failed', [
+                'file' => basename($filePath),
+                'error' => $e->getMessage()
+            ]);
+            throw $e;
+        }
+    }
+
+    // Helpers (unchanged)
     protected function getExifDate(array $exif): ?string
     {
-        // Prioritas pencarian tanggal
         $dateFields = [
             ['section' => 'EXIF', 'field' => 'DateTimeOriginal'],
             ['section' => 'EXIF', 'field' => 'DateTimeDigitized'],
             ['section' => 'IFD0', 'field' => 'DateTime'],
-            ['section' => null, 'field' => 'DateTimeOriginal'],
-            ['section' => null, 'field' => 'DateTime'],
         ];
 
         foreach ($dateFields as $dateField) {
-            $value = null;
-
-            if ($dateField['section']) {
-                $value = $exif[$dateField['section']][$dateField['field']] ?? null;
-            } else {
-                $value = $exif[$dateField['field']] ?? null;
-            }
-
-            if ($value && !empty($value)) {
-                try {
-                    // Format EXIF date: "2024:11:19 10:30:45"
-                    $dateStr = str_replace(':', '-', substr($value, 0, 10)) . substr($value, 10);
-                    $timestamp = strtotime($dateStr);
-
-                    if ($timestamp !== false) {
-                        return date('Y-m-d H:i:s', $timestamp);
-                    }
-                } catch (\Exception $e) {
-                    continue;
+            $value = $exif[$dateField['section']][$dateField['field']] ?? null;
+            if ($value) {
+                $dateStr = str_replace(':', '-', substr($value, 0, 10)) . substr($value, 10);
+                $timestamp = strtotime($dateStr);
+                if ($timestamp !== false) {
+                    return date('Y-m-d H:i:s', $timestamp);
                 }
             }
         }
-
         return null;
     }
 
-    /**
-     * Get device model (Make + Model)
-     */
     protected function getDeviceModel(array $exif): ?string
     {
-        $make = null;
-        $model = null;
-
-        // Try IFD0 section first (most common)
-        if (isset($exif['IFD0'])) {
-            $make = $exif['IFD0']['Make'] ?? null;
-            $model = $exif['IFD0']['Model'] ?? null;
-        }
-
-        // Fallback to root level
-        if (!$make) $make = $exif['Make'] ?? null;
-        if (!$model) $model = $exif['Model'] ?? null;
-
-        // Clean up values
-        $make = trim((string) $make);
-        $model = trim((string) $model);
+        $make = $exif['IFD0']['Make'] ?? null;
+        $model = $exif['IFD0']['Model'] ?? null;
 
         if ($make && $model) {
-            // Avoid duplication if model already contains make
             if (stripos($model, $make) === false) {
-                return $make . ' ' . $model;
+                return trim($make . ' ' . $model);
             }
-            return $model;
+            return trim($model);
         }
-
         return $model ?: $make ?: null;
     }
 
-    /**
-     * Get camera ISO
-     */
     protected function getCameraISO(array $exif): ?string
     {
-        // Check EXIF section
-        if (isset($exif['EXIF']['ISOSpeedRatings'])) {
-            $iso = $exif['EXIF']['ISOSpeedRatings'];
-            return is_array($iso) ? implode(', ', $iso) : (string) $iso;
-        }
-
-        // Check root level
-        if (isset($exif['ISOSpeedRatings'])) {
-            $iso = $exif['ISOSpeedRatings'];
-            return is_array($iso) ? implode(', ', $iso) : (string) $iso;
-        }
-
-        return null;
+        $iso = $exif['EXIF']['ISOSpeedRatings'] ?? null;
+        return $iso ? (is_array($iso) ? implode(', ', $iso) : (string) $iso) : null;
     }
 
-    /**
-     * Get shutter speed
-     */
     protected function getShutterSpeed(array $exif): ?string
     {
-        $exposureTime = null;
-
-        // Check EXIF section
-        if (isset($exif['EXIF']['ExposureTime'])) {
-            $exposureTime = $exif['EXIF']['ExposureTime'];
-        } elseif (isset($exif['ExposureTime'])) {
-            $exposureTime = $exif['ExposureTime'];
-        }
-
-        if ($exposureTime) {
-            // Convert fraction to readable format
-            if (is_string($exposureTime) && strpos($exposureTime, '/') !== false) {
-                return $exposureTime . 's';
-            }
-            return $exposureTime . 's';
-        }
-
-        return null;
+        $exposure = $exif['EXIF']['ExposureTime'] ?? null;
+        return $exposure ? "{$exposure}s" : null;
     }
 
-    /**
-     * Get aperture value
-     */
     protected function getAperture(array $exif): ?string
     {
-        // Try FNumber first (more accurate)
         if (isset($exif['EXIF']['FNumber'])) {
-            $fNumber = $exif['EXIF']['FNumber'];
-            $value = $this->evaluateFraction($fNumber);
+            $value = $this->evaluateFraction($exif['EXIF']['FNumber']);
             return 'f/' . number_format($value, 1);
         }
-
-        if (isset($exif['FNumber'])) {
-            $fNumber = $exif['FNumber'];
-            $value = $this->evaluateFraction($fNumber);
-            return 'f/' . number_format($value, 1);
-        }
-
-        // Fallback to ApertureValue
-        if (isset($exif['EXIF']['ApertureValue'])) {
-            $apertureValue = $exif['EXIF']['ApertureValue'];
-            $value = $this->evaluateFraction($apertureValue);
-            // Convert APEX value to f-number: f = 2^(value/2)
-            $fNumber = pow(2, $value / 2);
-            return 'f/' . number_format($fNumber, 1);
-        }
-
         return null;
     }
 
-    /**
-     * Extract GPS coordinates
-     */
     protected function extractGpsCoordinates(array $exif): array
     {
-        $coordinates = [];
+        $gps = $exif['GPS'] ?? null;
+        if (!$gps) return [];
 
-        if (!isset($exif['GPS'])) {
-            return $coordinates;
+        $coords = [];
+
+        if (isset($gps['GPSLatitude'], $gps['GPSLatitudeRef'])) {
+            $coords['latitude'] = $this->convertGpsToDecimal($gps['GPSLatitude'], $gps['GPSLatitudeRef']);
         }
 
-        $gps = $exif['GPS'];
-
-        // Latitude
-        if (isset($gps['GPSLatitude']) && isset($gps['GPSLatitudeRef'])) {
-            $lat = $this->convertGpsToDecimal($gps['GPSLatitude'], $gps['GPSLatitudeRef']);
-            if ($lat !== null) {
-                $coordinates['latitude'] = $lat;
-            }
+        if (isset($gps['GPSLongitude'], $gps['GPSLongitudeRef'])) {
+            $coords['longitude'] = $this->convertGpsToDecimal($gps['GPSLongitude'], $gps['GPSLongitudeRef']);
         }
 
-        // Longitude
-        if (isset($gps['GPSLongitude']) && isset($gps['GPSLongitudeRef'])) {
-            $lon = $this->convertGpsToDecimal($gps['GPSLongitude'], $gps['GPSLongitudeRef']);
-            if ($lon !== null) {
-                $coordinates['longitude'] = $lon;
-            }
-        }
-
-        return $coordinates;
+        return $coords;
     }
 
-    /**
-     * Convert GPS coordinate to decimal
-     */
-    protected function convertGpsToDecimal(array $coordinate, string $ref): ?float
+    protected function convertGpsToDecimal(array $coord, string $ref): ?float
     {
         try {
-            $degrees = count($coordinate) > 0 ? $this->evaluateFraction($coordinate[0]) : 0;
-            $minutes = count($coordinate) > 1 ? $this->evaluateFraction($coordinate[1]) : 0;
-            $seconds = count($coordinate) > 2 ? $this->evaluateFraction($coordinate[2]) : 0;
+            $degrees = $this->evaluateFraction($coord[0] ?? 0);
+            $minutes = $this->evaluateFraction($coord[1] ?? 0);
+            $seconds = $this->evaluateFraction($coord[2] ?? 0);
 
             $decimal = $degrees + ($minutes / 60) + ($seconds / 3600);
-
-            // Apply direction
-            if (in_array($ref, ['S', 'W'])) {
+            if ($ref === 'S' || $ref === 'W') {
                 $decimal *= -1;
             }
 
-            return round($decimal, 8);
+            return round($decimal, 6);
         } catch (\Exception $e) {
-            Log::warning('GPS conversion failed', ['error' => $e->getMessage()]);
             return null;
         }
     }
 
-    /**
-     * Evaluate fraction string (e.g., "1/60" -> 0.0167)
-     */
     protected function evaluateFraction($value): float
     {
         if (is_string($value) && strpos($value, '/') !== false) {
-            $parts = explode('/', $value);
-            if (count($parts) === 2 && $parts[1] != 0) {
-                return (float) $parts[0] / (float) $parts[1];
-            }
+            [$num, $den] = explode('/', $value);
+            return (float) $num / (float) $den;
         }
-
         return (float) $value;
     }
 }

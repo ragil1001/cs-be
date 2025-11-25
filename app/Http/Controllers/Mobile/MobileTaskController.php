@@ -8,6 +8,7 @@ use App\Models\TaskWorkSession;
 use App\Models\TaskPhoto;
 use App\Models\EmployeeSchedule;
 use App\Jobs\ProcessTaskPhotoUpload;
+use App\Services\ImageCompressionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
@@ -371,20 +372,21 @@ class MobileTaskController extends Controller
         }
     }
 
-    /**
-     * Upload photos (before/after)
-     */
-    public function uploadPhotos(Request $request, int $sessionId)
+    public function uploadPhotos(Request $request, int $sessionId, ImageCompressionService $compressionService)
     {
         try {
             $validated = $request->validate([
                 'type' => 'required|in:before,after',
                 'photos' => 'required|array|min:1|max:10',
-                'photos.*' => 'required|file|mimes:jpeg,jpg,png|max:10240' // 10MB
+                'photos.*' => [
+                    'required',
+                    'file',
+                    'mimes:jpeg,jpg,png,heic,heif,webp',
+                    'max:20480' // 20MB
+                ]
             ]);
 
             $employee = $request->user();
-
             $session = TaskWorkSession::with('cleaningTask')->findOrFail($sessionId);
 
             // Verify ownership
@@ -397,42 +399,41 @@ class MobileTaskController extends Controller
 
             // Check if can add photos
             if (!$session->canAddPhotos($validated['type'])) {
-                $message = $validated['type'] === 'after'
-                    ? 'Anda harus mengupload foto before terlebih dahulu'
-                    : 'Sesi ini sudah selesai';
-
                 return response()->json([
                     'success' => false,
-                    'message' => $message
+                    'message' => $validated['type'] === 'after'
+                        ? 'Anda harus mengupload foto before terlebih dahulu'
+                        : 'Sesi ini sudah selesai'
                 ], 422);
             }
 
             $uploadedPhotos = [];
             $failedUploads = [];
-            $exifWarnings = [];
 
             DB::beginTransaction();
 
             foreach ($request->file('photos') as $index => $file) {
                 try {
-                    $uploadResult = $this->processPhotoUpload($file, $session, $validated['type']);
+                    // Process each file SYNCHRONOUSLY
+                    $uploadResult = $this->processPhotoSync(
+                        $file,
+                        $session,
+                        $validated['type'],
+                        $compressionService
+                    );
+
                     $uploadedPhotos[] = $uploadResult;
 
-                    // Check for EXIF warnings
-                    if (isset($uploadResult['exif_warning'])) {
-                        $exifWarnings[] = [
-                            'file_name' => $uploadResult['file_name'],
-                            'warning' => $uploadResult['exif_warning'],
-                            'missing_data' => $uploadResult['missing_exif_data'] ?? []
-                        ];
-                    }
+                    // Free memory
+                    unset($file);
                 } catch (\Exception $e) {
                     $failedUploads[] = [
                         'index' => $index,
+                        'file_name' => $file->getClientOriginalName(),
                         'error' => $e->getMessage()
                     ];
 
-                    Log::warning('Photo upload failed', [
+                    Log::error('Photo upload failed', [
                         'session_id' => $sessionId,
                         'type' => $validated['type'],
                         'index' => $index,
@@ -445,11 +446,11 @@ class MobileTaskController extends Controller
 
             // Clear cache
             $task = $session->cleaningTask;
-            Cache::forget("task:detail:{$task->id}:employee:{$employee->id}");
+            cache()->forget("task:detail:{$task->id}:employee:{$employee->id}");
 
             $response = [
                 'success' => true,
-                'message' => count($uploadedPhotos) . ' foto berhasil diunggah',
+                'message' => count($uploadedPhotos) . ' foto berhasil diproses',
                 'data' => [
                     'uploaded_count' => count($uploadedPhotos),
                     'failed_count' => count($failedUploads),
@@ -459,12 +460,7 @@ class MobileTaskController extends Controller
 
             if (!empty($failedUploads)) {
                 $response['data']['failed_uploads'] = $failedUploads;
-            }
-
-            // Add EXIF warnings if any
-            if (!empty($exifWarnings)) {
-                $response['data']['exif_warnings'] = $exifWarnings;
-                $response['warning'] = 'Beberapa foto tidak memiliki data EXIF lengkap. Pastikan foto diambil langsung dari kamera, bukan screenshot atau foto yang sudah diedit.';
+                $response['message'] .= ', ' . count($failedUploads) . ' gagal';
             }
 
             return response()->json($response, 201);
@@ -474,177 +470,277 @@ class MobileTaskController extends Controller
             Log::error('Upload photos failed', [
                 'session_id' => $sessionId,
                 'employee_id' => $request->user()->id,
-                'error' => $e->getMessage()
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString()
             ]);
 
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal mengupload foto',
+                'message' => 'Gagal mengupload foto: ' . $e->getMessage(),
                 'error_code' => 'SERVER_ERROR'
             ], 500);
         }
     }
 
-    /**
-     * Process single photo upload
-     */
-    protected function processPhotoUpload($file, TaskWorkSession $session, string $type): array
-    {
+    protected function processPhotoSync(
+        $file,
+        TaskWorkSession $session,
+        string $type,
+        ImageCompressionService $compressionService
+    ): array {
         $task = $session->cleaningTask;
+        $startTime = microtime(true);
 
         // Generate unique filename
         $timestamp = now()->format('YmdHis');
-        $random = substr(md5(uniqid()), 0, 8);
-        $extension = $file->getClientOriginalExtension();
-        $filename = "task_{$task->id}_session_{$session->id}_{$type}_{$timestamp}_{$random}.{$extension}";
+        $random = substr(md5(uniqid(mt_rand(), true)), 0, 8);
+        $originalExtension = strtolower($file->getClientOriginalExtension());
+        $filename = "task_{$task->id}_session_{$session->id}_{$type}_{$timestamp}_{$random}.{$originalExtension}";
 
         // Define path
         $date = $task->task_date->format('Y/m');
-        $relativePath = "task_photos/{$date}/{$filename}";
+        $storagePath = "task_photos/{$date}";
+        $relativePath = "{$storagePath}/{$filename}";
 
-        // Store to temp first
-        $tempPath = "temp/{$filename}";
-        $file->storeAs('temp', $filename, 'local');
+        // Get original file info
+        $originalSize = $file->getSize();
+        $originalName = $file->getClientOriginalName();
 
-        // Get file info
-        $fileSize = $file->getSize();
-        $mimeType = $file->getMimeType();
+        // Save to temp location first
+        $tempFilename = "temp_{$filename}";
+        Storage::disk('local')->putFileAs('temp', $file, $tempFilename);
+        $tempPath = Storage::disk('local')->path("temp/{$tempFilename}");
 
-        // Quick EXIF check (sebelum processing)
-        $fullTempPath = storage_path('app/' . $tempPath);
-        $exifValidation = $this->validatePhotoExif($fullTempPath);
-
-        // Create photo record
-        $photo = TaskPhoto::create([
-            'work_session_id' => $session->id,
-            'type' => $type,
-            'file_path' => $relativePath,
-            'file_name' => $file->getClientOriginalName(),
-            'file_size' => $fileSize,
-            'mime_type' => $mimeType,
-            'uploaded_at' => now()
+        Log::info('Starting photo processing', [
+            'file' => $originalName,
+            'size' => number_format($originalSize / 1024, 2) . ' KB',
+            'format' => $originalExtension
         ]);
 
-        // Move to final location
-        Storage::disk('local')->move($tempPath, $relativePath);
-
-        // Dispatch job untuk compression dan EXIF extraction
-        ProcessTaskPhotoUpload::dispatch($relativePath, $photo->id)
-            ->onQueue('photos');
-
-        $result = [
-            'id' => $photo->id,
-            'file_name' => $photo->file_name,
-            'file_size' => $photo->formatted_size,
-            'type' => $photo->type,
-            'uploaded_at' => $photo->uploaded_at,
-            'processing' => true,
-            'has_exif' => $exifValidation['has_exif']
-        ];
-
-        // Add warning if EXIF data incomplete
-        if (!$exifValidation['has_exif'] || !empty($exifValidation['missing_data'])) {
-            $result['exif_warning'] = $exifValidation['warning'];
-            $result['missing_exif_data'] = $exifValidation['missing_data'];
-        }
-
-        return $result;
-    }
-
-    /**
-     * Validate photo EXIF data
-     */
-    protected function validatePhotoExif(string $filePath): array
-    {
-        $validation = [
-            'has_exif' => false,
-            'warning' => null,
-            'missing_data' => []
-        ];
-
         try {
-            if (!function_exists('exif_read_data')) {
-                $validation['warning'] = 'Tidak dapat membaca data EXIF foto';
-                return $validation;
+            // STEP 1: Convert to JPEG (with EXIF preservation)
+            $conversionResult = $compressionService->convertToJpeg($tempPath, false);
+
+            if ($conversionResult['converted']) {
+                $tempPath = $conversionResult['new_path'];
+                Log::info('Image converted to JPEG', [
+                    'reencoded' => $conversionResult['reencoded'] ?? false
+                ]);
             }
 
-            $exif = @exif_read_data($filePath, null, true);
+            // STEP 2: Extract EXIF (BEFORE compression)
+            $exifData = $compressionService->extractExif($tempPath);
 
-            if ($exif === false || empty($exif)) {
-                $validation['warning'] = 'Foto tidak memiliki data EXIF. Pastikan ini foto asli dari kamera, bukan screenshot atau foto yang sudah diedit.';
-                $validation['missing_data'] = ['all'];
-                return $validation;
+            Log::info('EXIF extracted', [
+                'has_datetime' => !empty($exifData['photo_taken_at']),
+                'has_device' => !empty($exifData['device_model']),
+                'has_gps' => !empty($exifData['gps_latitude'])
+            ]);
+
+            // STEP 3: Compress image
+            $compressionResult = $compressionService->compress($tempPath, [
+                'max_width' => 1920,
+                'max_height' => 1920,
+                'quality' => 80
+            ]);
+
+            // STEP 4: Move to final location
+            Storage::disk('local')->makeDirectory($storagePath);
+            $finalPath = Storage::disk('local')->path($relativePath);
+
+            // Ensure .jpeg extension
+            if (!str_ends_with($finalPath, '.jpeg')) {
+                $finalPath = preg_replace('/\.[^.]+$/', '.jpeg', $finalPath);
+                $relativePath = preg_replace('/\.[^.]+$/', '.jpeg', $relativePath);
             }
 
-            // Check critical EXIF fields
-            $criticalFields = [
-                'DateTime' => 'Tanggal/waktu pengambilan foto',
-                'DateTimeOriginal' => 'Waktu asli foto',
-                'Make' => 'Merek perangkat',
-                'Model' => 'Model perangkat'
+            rename($tempPath, $finalPath);
+
+            // STEP 5: Create photo record with complete data
+            $photo = TaskPhoto::create([
+                'work_session_id' => $session->id,
+                'type' => $type,
+                'file_path' => $relativePath,
+                'file_name' => $originalName,
+                'file_size' => $compressionResult['file_size'],
+                'mime_type' => 'image/jpeg',
+
+                // Dimensions
+                'original_width' => $compressionResult['original_width'],
+                'original_height' => $compressionResult['original_height'],
+                'compressed_width' => $compressionResult['compressed_width'],
+                'compressed_height' => $compressionResult['compressed_height'],
+
+                // EXIF Data
+                'photo_taken_at' => $exifData['photo_taken_at'],
+                'device_model' => $exifData['device_model'],
+                'camera_iso' => $exifData['camera_iso'],
+                'shutter_speed' => $exifData['shutter_speed'],
+                'aperture' => $exifData['aperture'],
+                'gps_latitude' => $exifData['gps_latitude'],
+                'gps_longitude' => $exifData['gps_longitude'],
+
+                'uploaded_at' => now()
+            ]);
+
+            $processingTime = round((microtime(true) - $startTime) * 1000, 2);
+
+            Log::info('Photo processed successfully', [
+                'photo_id' => $photo->id,
+                'processing_time_ms' => $processingTime,
+                'compression_ratio' => $compressionResult['compression_ratio'] . '%'
+            ]);
+
+            // Return complete result
+            return [
+                'id' => $photo->id,
+                'file_name' => $photo->file_name,
+                'type' => $photo->type,
+
+                // File info
+                'original_size' => number_format($originalSize / 1024, 2) . ' KB',
+                'compressed_size' => $photo->formatted_size,
+                'compression_ratio' => $compressionResult['compression_ratio'] . '%',
+
+                // Dimensions
+                'original_dimensions' => "{$photo->original_width}x{$photo->original_height}",
+                'compressed_dimensions' => "{$photo->compressed_width}x{$photo->compressed_height}",
+
+                // EXIF Data (if available)
+                'exif' => [
+                    'photo_taken_at' => $photo->photo_taken_at?->format('Y-m-d H:i:s'),
+                    'device_model' => $photo->device_model,
+                    'camera_iso' => $photo->camera_iso,
+                    'shutter_speed' => $photo->shutter_speed,
+                    'aperture' => $photo->aperture,
+                    'gps_latitude' => $photo->gps_latitude,
+                    'gps_longitude' => $photo->gps_longitude,
+                    'has_exif' => !empty($photo->photo_taken_at) || !empty($photo->device_model)
+                ],
+
+                'uploaded_at' => $photo->uploaded_at->format('Y-m-d H:i:s'),
+                'processing_time_ms' => $processingTime,
+                'status' => 'completed'
             ];
-
-            $missingCritical = [];
-            $hasAnyCritical = false;
-
-            foreach ($criticalFields as $field => $description) {
-                $found = false;
-
-                // Check in EXIF section
-                if (isset($exif['EXIF'][$field]) && !empty($exif['EXIF'][$field])) {
-                    $found = true;
-                    $hasAnyCritical = true;
-                }
-
-                // Check in IFD0 section for Make/Model
-                if (!$found && isset($exif['IFD0'][$field]) && !empty($exif['IFD0'][$field])) {
-                    $found = true;
-                    $hasAnyCritical = true;
-                }
-
-                // Check root level
-                if (!$found && isset($exif[$field]) && !empty($exif[$field])) {
-                    $found = true;
-                    $hasAnyCritical = true;
-                }
-
-                if (!$found) {
-                    $missingCritical[] = $description;
-                }
-            }
-
-            if (!$hasAnyCritical) {
-                $validation['warning'] = 'Foto tidak memiliki data EXIF yang valid. Kemungkinan ini bukan foto asli dari kamera.';
-                $validation['missing_data'] = ['all'];
-                return $validation;
-            }
-
-            // Check for GPS data (optional but good to have)
-            $hasGPS = isset($exif['GPS']) &&
-                isset($exif['GPS']['GPSLatitude']) &&
-                isset($exif['GPS']['GPSLongitude']);
-
-            if (!$hasGPS) {
-                $missingCritical[] = 'Lokasi GPS';
-            }
-
-            if (!empty($missingCritical)) {
-                $validation['has_exif'] = true; // Ada EXIF tapi tidak lengkap
-                $validation['warning'] = 'Foto memiliki data EXIF tidak lengkap';
-                $validation['missing_data'] = $missingCritical;
-            } else {
-                $validation['has_exif'] = true;
-            }
         } catch (\Exception $e) {
-            Log::warning('EXIF validation failed', [
-                'file' => $filePath,
+            // Cleanup on error
+            if (file_exists($tempPath)) {
+                unlink($tempPath);
+            }
+
+            Log::error('Photo processing failed', [
+                'file' => $originalName,
                 'error' => $e->getMessage()
             ]);
 
-            $validation['warning'] = 'Tidak dapat memvalidasi data EXIF foto';
+            throw new \Exception("Gagal memproses foto: {$e->getMessage()}");
         }
+    }
 
-        return $validation;
+
+    public function checkPhotoStatus(Request $request, int $photoId)
+    {
+        try {
+            $employee = $request->user();
+            $photo = TaskPhoto::with('workSession.cleaningTask')->findOrFail($photoId);
+
+            // Verify ownership
+            if ($photo->workSession->cleaningTask->employee_id !== $employee->id) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Anda tidak memiliki akses ke foto ini'
+                ], 403);
+            }
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'id' => $photo->id,
+                    'status' => 'completed',
+                    'file_name' => $photo->file_name,
+                    'file_size' => $photo->formatted_size,
+                    'dimensions' => "{$photo->compressed_width}x{$photo->compressed_height}",
+
+                    // EXIF Data
+                    'exif' => [
+                        'photo_taken_at' => $photo->photo_taken_at?->format('Y-m-d H:i:s'),
+                        'device_model' => $photo->device_model,
+                        'camera_iso' => $photo->camera_iso,
+                        'shutter_speed' => $photo->shutter_speed,
+                        'aperture' => $photo->aperture,
+                        'gps_latitude' => $photo->gps_latitude,
+                        'gps_longitude' => $photo->gps_longitude,
+                        'has_exif' => !empty($photo->photo_taken_at) || !empty($photo->device_model)
+                    ],
+
+                    'uploaded_at' => $photo->uploaded_at->format('Y-m-d H:i:s')
+                ]
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Check photo status failed', [
+                'photo_id' => $photoId,
+                'error' => $e->getMessage()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal memeriksa status foto'
+            ], 500);
+        }
+    }
+
+    public function checkPhotosStatus(Request $request)
+    {
+        try {
+            $validated = $request->validate([
+                'photo_ids' => 'required|array|min:1|max:50',
+                'photo_ids.*' => 'required|integer'
+            ]);
+
+            $employee = $request->user();
+
+            $photos = TaskPhoto::with('workSession.cleaningTask')
+                ->whereIn('id', $validated['photo_ids'])
+                ->get();
+
+            $results = [];
+            foreach ($photos as $photo) {
+                // Verify ownership
+                if ($photo->workSession->cleaningTask->employee_id !== $employee->id) {
+                    continue;
+                }
+
+                $isProcessing = 'Processing...';
+                $isCompressed = !empty($photo->compressed_width);
+
+                $status = 'completed';
+                if ($isProcessing || !$isCompressed) {
+                    $status = 'processing';
+                } else {
+                    $status = 'failed';
+                }
+
+                $results[] = [
+                    'id' => $photo->id,
+                    'status' => $status,
+                    'is_compressed' => $isCompressed
+                ];
+            }
+
+            return response()->json([
+                'success' => true,
+                'data' => $results
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Batch check photo status failed', [
+                'error' => $e->getMessage()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal memeriksa status foto'
+            ], 500);
+        }
     }
 
     /**
